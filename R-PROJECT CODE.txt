@@ -1,0 +1,149 @@
+# ===========================
+# Step 0: Install & Load Packages
+# ===========================
+needed <- c("dplyr","ggplot2","lubridate","caret","rpart","randomForest","gridExtra")
+new_pkgs <- needed[!(needed %in% installed.packages()[,"Package"])]
+if(length(new_pkgs)) install.packages(new_pkgs)
+lapply(needed, library, character.only = TRUE)
+
+# ===========================
+# Step 1: Load & Clean Data
+# ===========================
+weather <- read.csv("weatherHistory.csv", stringsAsFactors = FALSE)
+
+# Clean column names
+names(weather) <- gsub("\\.", "_", names(weather))
+
+# Convert date & extract features
+weather$Formatted_Date <- lubridate::ymd_hms(weather$Formatted_Date)
+weather$year   <- lubridate::year(weather$Formatted_Date)
+weather$month  <- lubridate::month(weather$Formatted_Date)
+weather$day    <- lubridate::day(weather$Formatted_Date)
+weather$hour   <- lubridate::hour(weather$Formatted_Date)
+
+# Keep numeric columns for modeling
+weather_clean <- weather %>%
+  select(
+    Temperature__C_,
+    Apparent_Temperature__C_,
+    Humidity,
+    Wind_Speed__km_h_,
+    Wind_Bearing__degrees_,
+    Visibility__km_,
+    Pressure__millibars_,
+    year, month, day, hour
+  ) %>%
+  na.omit() %>%
+  distinct()
+
+cat("Cleaned Data Size:", dim(weather_clean), "\n")
+
+# Optional: use subset to speed up
+set.seed(123)
+sample_index <- sample(1:nrow(weather_clean), 20000)  # 20k rows
+weather_small <- weather_clean[sample_index, ]
+
+# ===========================
+# Step 2: Train/Test Split
+# ===========================
+train_index <- caret::createDataPartition(weather_small$Temperature__C_, p = 0.8, list = FALSE)
+train_data <- weather_small[train_index, ]
+test_data  <- weather_small[-train_index, ]
+
+cat("Train size:", dim(train_data), "\n")
+cat("Test size:", dim(test_data), "\n")
+
+# ===========================
+# Step 3: Linear Regression
+# ===========================
+lm_model <- lm(Temperature__C_ ~ Humidity + Wind_Speed__km_h_ + Visibility__km_ + Pressure__millibars_,
+               data = train_data)
+lm_pred <- predict(lm_model, newdata = test_data)
+
+lm_rmse <- sqrt(mean((test_data$Temperature__C_ - lm_pred)^2))
+lm_mae  <- mean(abs(test_data$Temperature__C_ - lm_pred))
+lm_r2   <- 1 - sum((test_data$Temperature__C_ - lm_pred)^2)/sum((test_data$Temperature__C_ - mean(test_data$Temperature__C_))^2)
+
+# ===========================
+# Step 4: Decision Tree
+# ===========================
+dt_model <- rpart(Temperature__C_ ~ Humidity + Wind_Speed__km_h_ + Visibility__km_ + Pressure__millibars_,
+                  data = train_data, method = "anova")
+dt_pred <- predict(dt_model, newdata = test_data)
+
+dt_rmse <- sqrt(mean((test_data$Temperature__C_ - dt_pred)^2))
+dt_mae  <- mean(abs(test_data$Temperature__C_ - dt_pred))
+dt_r2   <- 1 - sum((test_data$Temperature__C_ - dt_pred)^2)/sum((test_data$Temperature__C_ - mean(test_data$Temperature__C_))^2)
+
+# ===========================
+# Step 5: Random Forest (fast)
+# ===========================
+rf_model <- randomForest(Temperature__C_ ~ Humidity + Wind_Speed__km_h_ + Visibility__km_ + Pressure__millibars_,
+                         data = train_data, ntree = 20)  # lighter forest
+rf_pred <- predict(rf_model, newdata = test_data)
+
+rf_rmse <- sqrt(mean((test_data$Temperature__C_ - rf_pred)^2))
+rf_mae  <- mean(abs(test_data$Temperature__C_ - rf_pred))
+rf_r2   <- 1 - sum((test_data$Temperature__C_ - rf_pred)^2)/sum((test_data$Temperature__C_ - mean(test_data$Temperature__C_))^2)
+
+# ===========================
+# Step 6: Compare Models
+# ===========================
+results <- data.frame(
+  Model = c("Linear Regression", "Decision Tree", "Random Forest"),
+  RMSE  = c(lm_rmse, dt_rmse, rf_rmse),
+  MAE   = c(lm_mae, dt_mae, rf_mae),
+  R2    = c(lm_r2, dt_r2, rf_r2)
+)
+print(results)
+
+# ===========================
+# Step 7: Plot Predicted vs Actual
+# ===========================
+p1 <- ggplot(test_data, aes(x = Temperature__C_, y = lm_pred)) +
+  geom_point(alpha = 0.2, color = "blue") + geom_abline(slope = 1, intercept = 0, color = "red") +
+  labs(title="Linear Regression: Predicted vs Actual", x="Actual Temp", y="Predicted Temp") +
+  theme_minimal()
+
+p2 <- ggplot(test_data, aes(x = Temperature__C_, y = dt_pred)) +
+  geom_point(alpha = 0.2, color = "green") + geom_abline(slope = 1, intercept = 0, color = "red") +
+  labs(title="Decision Tree: Predicted vs Actual", x="Actual Temp", y="Predicted Temp") +
+  theme_minimal()
+
+p3 <- ggplot(test_data, aes(x = Temperature__C_, y = rf_pred)) +
+  geom_point(alpha = 0.2, color = "purple") + geom_abline(slope = 1, intercept = 0, color = "red") +
+  labs(title="Random Forest: Predicted vs Actual", x="Actual Temp", y="Predicted Temp") +
+  theme_minimal()
+
+gridExtra::grid.arrange(p1, p2, p3, ncol=1)
+
+# ===========================
+# Step 8: Random Forest Feature Importance
+# ===========================
+importance <- data.frame(Feature = rownames(rf_model$importance),
+                         Importance = rf_model$importance[,1])
+importance <- importance[order(-importance$Importance), ]
+
+ggplot(importance, aes(x = reorder(Feature, Importance), y = Importance)) +
+  geom_bar(stat = "identity", fill = "skyblue") +
+  coord_flip() +
+  labs(title="Random Forest Feature Importance", x="Features", y="Importance") +
+  theme_minimal()
+
+# ===========================
+# Step 9: Residual Plots (Optional)
+# ===========================
+residuals <- data.frame(
+  Linear = test_data$Temperature__C_ - lm_pred,
+  Tree   = test_data$Temperature__C_ - dt_pred,
+  RF     = test_data$Temperature__C_ - rf_pred
+)
+
+par(mfrow=c(3,1))
+plot(residuals$Linear, main="Linear Regression Residuals", ylab="Residuals", xlab="Index")
+abline(h=0, col="red")
+plot(residuals$Tree, main="Decision Tree Residuals", ylab="Residuals", xlab="Index")
+abline(h=0, col="red")
+plot(residuals$RF, main="Random Forest Residuals", ylab="Residuals", xlab="Index")
+abline(h=0, col="red")
+par(mfrow=c(1,1))
